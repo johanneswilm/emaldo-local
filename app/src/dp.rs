@@ -139,7 +139,13 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
     // end at state j. arg[k][j] = (next_state, battery power W) for the chosen
     // action, so the forward pass can reconstruct the plan.
     let inf = f64::INFINITY;
-    let mut value_next = vec![0.0f64; steps + 1];
+    // Energy left above the floor at the end of the horizon is not worthless:
+    // it saves an import after the horizon. Credit it at the horizon's mean
+    // import price after the discharge loss, so the plan neither dumps the
+    // pack in the last slots nor ignores a refill that the next day needs.
+    let mean_import = import.iter().sum::<f64>() / n as f64;
+    let terminal = |j: usize| -> f64 { -(energy_of(j) - floor_wh) / 1000.0 * eta * mean_import };
+    let mut value_next: Vec<f64> = (0..=steps).map(terminal).collect();
     let mut arg: Vec<Vec<(u16, i32)>> = vec![vec![(0, 0); steps + 1]; n];
 
     for k in (0..n).rev() {
@@ -258,6 +264,8 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         });
         j = to;
     }
+    // Reported cost: the slots only, without the end-of-horizon credit.
+    let plan_cost = value_next[start_idx] - terminal(j);
 
     // Sleep pass: long runs of battery-idle, PV-free slots are marked Sleep
     // (inverters off), the same condition the greedy planner uses. DP does not
@@ -306,14 +314,14 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         slots.len(),
         charged / 1000.0,
         discharged / 1000.0,
-        value_next[start_idx]
+        plan_cost
     );
     Some(Plan {
         slots,
         now_power_w: now_power,
         now_intent,
         reason,
-        est_saving_eur: -value_next[start_idx].max(0.0),
+        est_saving_eur: -plan_cost.max(0.0),
     })
 }
 
@@ -528,7 +536,11 @@ mod tests {
         let house_wh = 400.0 * 0.25 * 96.0;
         assert!(dis_wh <= house_wh + 200.0, "exported with selling off: {dis_wh} Wh ({})", p.reason);
 
-        // Selling on: the plan may now dump far more at the export price.
+        // Selling on, with an export price worth selling at (above what the
+        // energy is worth kept for after the horizon): the plan may now
+        // discharge far more than the house uses.
+        let prices2: Vec<(i64, f64, f64)> = prices.iter().map(|&(t, p, _)| (t, p, p)).collect();
+        i.prices = &prices2;
         i.sell_from_battery = true;
         let p2 = plan(&i).expect("plan");
         let dis_wh2: f64 = p2.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w * 0.25).sum();
@@ -574,6 +586,20 @@ mod tests {
         let p = plan(&i).expect("plan");
         assert!(p.slots.iter().any(|s| s.intent == Intent::Charge), "{}", p.reason);
         assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge), "{}", p.reason);
+    }
+
+    #[test]
+    fn dpp_keeps_stored_energy_at_the_horizon_end() {
+        // Flat import 0.30, export 0.25, selling on. Selling the pack at 0.25
+        // only looks profitable if the energy left at the end is worth zero.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.30, 0.25)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load_w = 0.0;
+        i.sell_from_battery = true;
+        i.soc = 80.0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().all(|s| s.power_w >= -1.0), "dumped the pack: {}", p.reason);
     }
 
     #[test]
