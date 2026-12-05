@@ -350,6 +350,7 @@ mod tests {
             wear_eur_per_kwh: 0.0,
             self_consumption_w: 0.0,
             sell_from_battery: true,
+            pv_routing: false,
             forced_idle: vec![],
             ev_slots: vec![],
             now: 1_000_000,

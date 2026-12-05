@@ -906,6 +906,9 @@ fn compute_plan(
             wear_eur_per_kwh: o.wear_eur_per_kwh,
             self_consumption_w,
             sell_from_battery: o.sell_from_battery,
+            // Filled from policy.optimizer.pv_routing once the host has the
+            // switch (follow-house change); until then PV surplus is stored.
+            pv_routing: false,
             forced_idle: forced_idle.clone(),
             ev_slots,
             now,
