@@ -82,7 +82,9 @@ fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
 /// Build the DP-optimal plan. Returns `None` when the input is unusable, so
 /// the caller can fall back to the greedy planner.
 pub fn plan(inp: &Inputs) -> Option<Plan> {
-    let eta = inp.round_trip_eff.clamp(0.5, 1.0);
+    // `round_trip_eff` is the whole cycle; each leg (grid -> pack, pack ->
+    // house) loses its square root, as in the greedy planner's `cheapest/eta`.
+    let eta = inp.round_trip_eff.clamp(0.5, 1.0).sqrt();
     let floor = (inp.reserve_percent + inp.reserve_margin_percent).clamp(0.0, 100.0);
     let cap = inp.max_soc_percent.clamp(floor, 100.0);
     let cap_wh = if inp.capacity_wh > 0.0 { inp.capacity_wh } else { return None };
@@ -427,6 +429,9 @@ mod tests {
             .collect();
         let mut i = inp(now, &prices, &[]);
         i.soc = 60.0;
+        // Keep the budget scarce: at 0.70 a refill at 0.55 costs 0.786 per
+        // kWh delivered, more than the 0.75 peak pays.
+        i.round_trip_eff = 0.70;
         i.sell_from_battery = true;
         let p = plan(&i).expect("plan");
         let discharged: Vec<f64> = p.slots.iter().filter(|s| s.intent == Intent::Discharge).map(|s| s.price).collect();
@@ -550,6 +555,25 @@ mod tests {
         let dis: Vec<f64> = p.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w).collect();
         assert!(!dis.is_empty(), "no discharge with selling off: {}", p.reason);
         assert!(dis.iter().all(|&w| w <= 1000.0 + 1.0), "discharge above house load: {dis:?}");
+    }
+
+    #[test]
+    fn dpp_round_trip_eff_is_counted_once() {
+        // Buy at 0.100, sell at 0.115: pays at a 0.90 round trip
+        // (0.100 / 0.90 = 0.111), not at 0.90 per leg (0.100 / 0.81 = 0.123).
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let p = if i < 48 { 0.100 } else { 0.115 };
+                (now + i as i64 * 900, p, p)
+            })
+            .collect();
+        let mut i = inp(now, &prices, &[]);
+        i.sell_from_battery = true;
+        i.soc = 12.0;
+        let p = plan(&i).expect("plan");
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Charge), "{}", p.reason);
+        assert!(p.slots.iter().any(|s| s.intent == Intent::Discharge), "{}", p.reason);
     }
 
     #[test]
