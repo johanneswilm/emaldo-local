@@ -201,13 +201,22 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             // not worth it. Charging from surplus PV is still allowed above.
             if !ev[k] {
                 let avail_out = (e_now - floor_wh).max(0.0) * eta;
-                let mut step_out = (inp.discharge_limit_w * slot_h).min(avail_out + band);
+                let mut step_out = (inp.discharge_limit_w * slot_h).min(avail_out);
                 // With selling off, a discharge may only serve the house, so
-                // cap it at the house demand (plus a slot's worth of the bleed).
+                // cap it at the house demand.
                 if !inp.sell_from_battery {
-                    step_out = step_out.min(house_w * slot_h + band);
+                    step_out = step_out.min(house_w * slot_h);
                 }
-                consider(index_of((e_now - step_out / eta).max(floor_wh)), -step_out / slot_h);
+                // Round the target state up, not to the nearest band: the
+                // energy delivered then never exceeds `step_out`, so a
+                // house-only discharge is never mistaken for an export. The
+                // setpoint is what the state change delivers.
+                let tgt = (e_now - step_out / eta).max(floor_wh);
+                let jt = (((tgt - floor_wh) / band).ceil().clamp(0.0, steps as f64)) as usize;
+                if jt < j {
+                    let out_wh = (e_now - energy_of(jt)) * eta;
+                    consider(jt, -out_wh / slot_h);
+                }
             }
             value_cur[j] = best;
             arg[k][j] = (best_to, best_w);
@@ -519,6 +528,28 @@ mod tests {
         let p2 = plan(&i).expect("plan");
         let dis_wh2: f64 = p2.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w * 0.25).sum();
         assert!(dis_wh2 > house_wh + 500.0, "selling on did not export: {dis_wh2} Wh ({})", p2.reason);
+    }
+
+    #[test]
+    fn dpp_discharges_into_the_house_with_selling_off() {
+        // The default configuration: selling off, export worth less than
+        // import. An expensive evening must be covered from the pack, and the
+        // discharge must stay within the house load.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96)
+            .map(|i| {
+                let p = if i < 32 { 0.10 } else { 0.60 };
+                (now + i as i64 * 900, p, 0.05)
+            })
+            .collect();
+        let load: Vec<(i64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 1000.0)).collect();
+        let mut i = inp(now, &prices, &[]);
+        i.load = &load;
+        i.soc = 80.0;
+        let p = plan(&i).expect("plan");
+        let dis: Vec<f64> = p.slots.iter().filter(|s| s.power_w < 0.0).map(|s| -s.power_w).collect();
+        assert!(!dis.is_empty(), "no discharge with selling off: {}", p.reason);
+        assert!(dis.iter().all(|&w| w <= 1000.0 + 1.0), "discharge above house load: {dis:?}");
     }
 
     #[test]
