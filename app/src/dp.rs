@@ -25,7 +25,7 @@ use crate::optimizer::{Intent, Plan, PlanSlot};
 /// Discretisation of the pack-energy state, Wh. 100 Wh keeps the terminal
 /// rounding error a small fraction of a 15 kWh pack and the state grid
 /// tractable for a 48 h horizon (~192 slots).
-pub const GRID_WH: f64 = 100.0;
+pub const GRID_WH: f64 = 20.0;
 
 pub struct Inputs<'a> {
     /// (start unix, import price EUR/kWh, export price EUR/kWh). Import is
