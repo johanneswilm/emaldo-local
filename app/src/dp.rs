@@ -70,11 +70,20 @@ pub struct Inputs<'a> {
     pub sleep_min_slots: u32,
 }
 
+/// Value of the sample covering `t`: the latest one starting at or before `t`
+/// within the hour, so hourly and 15-min series both line up; failing that,
+/// the closest sample within an hour.
 fn nearest(series: &[(i64, f64)], t: i64, default: f64) -> f64 {
     series
         .iter()
-        .filter(|(s, _)| (*s - t).abs() < 3600)
-        .max_by_key(|(s, _)| -*s)
+        .filter(|(s, _)| *s <= t && t - *s < 3600)
+        .max_by_key(|(s, _)| *s)
+        .or_else(|| {
+            series
+                .iter()
+                .filter(|(s, _)| (*s - t).abs() < 3600)
+                .min_by_key(|(s, _)| (*s - t).abs())
+        })
         .map(|(_, v)| *v)
         .unwrap_or(default)
 }
@@ -640,6 +649,22 @@ mod tests {
         // Never more than the surplus, and no grid charging anywhere.
         assert!(p.slots.iter().all(|s| s.power_w <= 3000.0 + 1.0), "{}", p.reason);
         assert!(p.slots.iter().all(|s| s.intent != Intent::Charge), "grid charge: {}", p.reason);
+    }
+
+    #[test]
+    fn nearest_picks_the_sample_covering_the_slot() {
+        // A 15-min series must not lag: each slot gets its own value.
+        let q: Vec<(i64, f64)> = (0..8).map(|i| (i * 900, i as f64)).collect();
+        for i in 0..8 {
+            assert_eq!(nearest(&q, i * 900, -1.0), i as f64);
+        }
+        // An hourly series covers its four quarters.
+        let h: Vec<(i64, f64)> = vec![(0, 1.0), (3600, 2.0)];
+        assert_eq!(nearest(&h, 2700, -1.0), 1.0);
+        assert_eq!(nearest(&h, 3600, -1.0), 2.0);
+        // Before the series starts, the closest sample within the hour.
+        assert_eq!(nearest(&h[1..], 2700, -1.0), 2.0);
+        assert_eq!(nearest(&h, 9000, -1.0), -1.0);
     }
 
     #[test]
