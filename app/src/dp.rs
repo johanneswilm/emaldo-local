@@ -155,6 +155,9 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
         // battery first; whatever is left is grid import, and any battery
         // surplus beyond it is grid export.
         let house_w = (load[k] - pv[k]).max(0.0);
+        // PV the house does not use (W). Storing it only costs the export it
+        // forgoes; whatever is not stored is exported.
+        let surplus_w = (pv[k] - load[k]).max(0.0);
         let mut value_cur = vec![inf; steps + 1];
         for j in 0..=steps {
             let e_now = energy_of(j);
@@ -184,8 +187,10 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
                 if to_grid_wh > 1.0 && !inp.sell_from_battery {
                     return;
                 }
-                let buy_wh = grid_e.max(0.0);
-                let cost = buy_wh / 1000.0 * imp
+                let in_wh = grid_e.max(0.0);
+                let from_pv_wh = in_wh.min(surplus_w * slot_h);
+                let cost = from_pv_wh / 1000.0 * exp
+                    + (in_wh - from_pv_wh) / 1000.0 * imp
                     - to_house_wh / 1000.0 * imp
                     - to_grid_wh / 1000.0 * exp;
                 let throughput = grid_e.abs() / 1000.0;
@@ -203,6 +208,18 @@ pub fn plan(inp: &Inputs) -> Option<Plan> {
             let room_in = (cap_wh_full - e_now).max(0.0) / eta;
             let step_in = (inp.charge_limit_w * slot_h).min(room_in + band);
             consider(index_of((e_now + step_in * eta).min(cap_wh_full)), step_in / slot_h);
+            // Store only the PV surplus (self-use), with no grid import. The
+            // target state is rounded down so the plan never counts on more
+            // than the surplus delivers.
+            if surplus_w > 0.0 {
+                let step_pv = (surplus_w.min(inp.charge_limit_w) * slot_h).min(room_in);
+                let tgt = (e_now + step_pv * eta).min(cap_wh_full);
+                let jt = (((tgt - floor_wh) / band).floor().clamp(0.0, steps as f64)) as usize;
+                if jt > j {
+                    let in_wh = (energy_of(jt) - e_now) / eta;
+                    consider(jt, in_wh / slot_h);
+                }
+            }
             // Discharge at full power (capped by available energy and limit).
             // In an EV-charging slot the battery must not discharge: the car's
             // pack dwarfs the house pack and dumping house energy into it is
@@ -600,6 +617,29 @@ mod tests {
         i.soc = 80.0;
         let p = plan(&i).expect("plan");
         assert!(p.slots.iter().all(|s| s.power_w >= -1.0), "dumped the pack: {}", p.reason);
+    }
+
+    #[test]
+    fn dpp_stores_pv_surplus_instead_of_exporting_it() {
+        // Flat import 0.30, export 0.05, 3 kW of surplus PV around midday and
+        // 1 kW of house load in the evening. Buying from the grid never pays
+        // here, but storing the surplus (worth 0.05) to cover the evening
+        // (worth 0.30) does.
+        let now = 1_000_000;
+        let prices: Vec<(i64, f64, f64)> = (0..96).map(|i| (now + i as i64 * 900, 0.30, 0.05)).collect();
+        let pv: Vec<(i64, f64)> = (0..96)
+            .map(|i| (now + i as i64 * 900, if (40..56).contains(&i) { 3500.0 } else { 0.0 }))
+            .collect();
+        let load: Vec<(i64, f64)> = (0..96).map(|i| (now + i as i64 * 900, if i >= 64 { 1000.0 } else { 500.0 })).collect();
+        let mut i = inp(now, &prices, &pv);
+        i.load = &load;
+        i.soc = 20.0;
+        let p = plan(&i).expect("plan");
+        let stored: f64 = p.slots.iter().filter(|s| s.intent == Intent::SelfUse).map(|s| s.power_w.max(0.0) * 0.25).sum();
+        assert!(stored > 5000.0, "surplus not stored ({stored} Wh): {}", p.reason);
+        // Never more than the surplus, and no grid charging anywhere.
+        assert!(p.slots.iter().all(|s| s.power_w <= 3000.0 + 1.0), "{}", p.reason);
+        assert!(p.slots.iter().all(|s| s.intent != Intent::Charge), "grid charge: {}", p.reason);
     }
 
     #[test]
