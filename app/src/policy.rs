@@ -683,7 +683,9 @@ fn current_action(
 ///     next replan sees the real SOC anyway.
 ///   * SelfUse: store the measured PV surplus, at least the planned power (a
 ///     plan may also charge from the grid in a sunny slot), up to the charge
-///     limit and below `max_soc_percent`. Never discharges.
+///     limit and below `max_soc_percent`. Never discharges. With
+///     `pv_routing` on, a SelfUse slot planned at 0 W is a planned PV export
+///     and keeps 0 W.
 /// Other intents keep the planned setpoint.
 fn follow_house(
     intent: crate::optimizer::Intent,
@@ -697,6 +699,7 @@ fn follow_house(
         Intent::Discharge if w < 0 && !policy.optimizer.sell_from_battery => {
             -((house.max(0.0).round() as i32).min(policy.discharge_limit_w.max(0)))
         }
+        Intent::SelfUse if w <= 0 && policy.optimizer.pv_routing => 0,
         Intent::SelfUse => {
             let planned = w.max(0);
             if st.battery.soc_percent >= policy.optimizer.max_soc_percent {
@@ -1369,6 +1372,22 @@ mod tests {
         // Other intents are untouched.
         assert_eq!(follow_house(Intent::Charge, 2000, &c, &s), 2000);
         assert_eq!(follow_house(Intent::Idle, 0, &c, &s), 0);
+    }
+
+    #[test]
+    fn follow_house_pv_routing_exports_where_the_plan_stores_nothing() {
+        use crate::optimizer::Intent;
+        let mut c = cfg_with("optimize");
+        c.optimizer.pv_routing = true;
+        let mut s = state_with_soc(60.0);
+        s.grid.net_w = -900.0;
+        // Planned 0 W: the plan keeps the room for later PV; export now.
+        assert_eq!(follow_house(Intent::SelfUse, 0, &c, &s), 0);
+        // Planned to store: follow the measured surplus as before.
+        assert_eq!(follow_house(Intent::SelfUse, 500, &c, &s), 900);
+        // Discharge still covers the house.
+        s.grid.net_w = 400.0;
+        assert_eq!(follow_house(Intent::Discharge, -1200, &c, &s), -400);
     }
 
     #[test]
